@@ -162,6 +162,8 @@ The first build downloads dependencies. After Cargo has cached them, add `--offl
 
 The editor opens with an editable garden sample. Choose **File → New sprite** to start a transparent canvas, or open an existing project. Save your editable work as **.pixel**; use PNG, sprite-sheet or GIF export for sharing.
 
+To open files from a terminal, run `pixelcraft --open hero.pixel enemy.aseprite`. The flag repeats and takes several paths, stopping at the next flag. Every file opens in its own tab in the order given, with the first one active; a missing or unreadable file shows its error and the rest still open. Add `--play` to start playback, or `--screenshot out.png` to save the window and exit.
+
 ## Recovery and expanded workflows
 
 Open tabs and unsaved documents are backed up locally every 15 seconds and at a confirmed exit, using a compressed, atomically replaced workspace file in PixelCraft's preferences directory. The previous backup is retained as a fallback. On startup PixelCraft reads the backup in the background and lists its documents in **Workspace recovery**. Restore or discard documents individually or together. Full restoration includes saved baselines, selections and canvas views. **Recover images** opens the chosen backup’s readable cels as layers or frames in a new unsaved sprite, including pixels from hidden layers. Autosave does not overwrite project files; Ctrl+S still saves your project. A crash can lose changes since the last backup. Screenshot/check runs do not read or write your session.

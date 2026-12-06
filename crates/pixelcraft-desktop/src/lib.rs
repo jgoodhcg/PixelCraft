@@ -225,6 +225,17 @@ struct FileOpenJob {
     target: OpenTarget,
     receiver: std::sync::mpsc::Receiver<(PathBuf, Result<Document, String>)>,
 }
+/// Files given to `--open`. The loader takes one at a time, in the order given.
+struct OpenBatch {
+    queue: std::collections::VecDeque<PathBuf>,
+    /// Tab of the first file that opened; it ends up active.
+    first: Option<usize>,
+    opened: usize,
+    /// `--play` starts on the first tab once the whole batch has loaded.
+    play: bool,
+    /// Shown together once the batch has loaded.
+    errors: Vec<String>,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasteMode {
     InPlace,
@@ -712,7 +723,7 @@ struct PixelCraft {
     timeline_destination: Option<(usize, usize)>,
     cel_occupied: Vec<Vec<bool>>,
     open_job: Option<FileOpenJob>,
-    play_after_open: bool,
+    open_batch: Option<OpenBatch>,
     export_job: Option<ExportJob>,
     export_confirmation: Option<export_actions::ExportConfirmation>,
     export_preflight: Option<export_actions::ExportPreflight>,
@@ -963,7 +974,7 @@ impl PixelCraft {
             timeline_destination: None,
             cel_occupied: vec![],
             open_job: None,
-            play_after_open: false,
+            open_batch: None,
             export_job: None,
             export_confirmation: None,
             export_preflight: None,
@@ -7781,13 +7792,15 @@ fn standalone_check(root: PathBuf) -> Result<(), String> {
     );
     Ok(())
 }
+/// Window flags, printed ahead of the shared headless tools by `--help`.
+const EDITOR_HELP: &str = "PixelCraft editor\n  pixelcraft [--open FILE...] [--play] [--screenshot PNG.png]\n--open repeats and each one lists paths up to the next flag. Every file opens in its own tab, in the order given, with the first one active. --play starts playback. --screenshot saves the window as a PNG and exits.";
 pub fn run() -> eframe::Result {
     let headless_args: Vec<String> = std::env::args().skip(1).collect();
     if headless_args
         .first()
         .is_some_and(|a| a == "--help" || a == "-h")
     {
-        println!("{}", crate::api::automation::CLI_HELP);
+        println!("{EDITOR_HELP}\n{}", crate::api::automation::CLI_HELP);
         return Ok(());
     }
     if headless_args
@@ -7824,14 +7837,12 @@ pub fn run() -> eframe::Result {
         return Ok(());
     }
     let mut shot = None;
-    let mut opening = None;
+    let mut opening = Vec::new();
     let mut play = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         if a == "--open" {
-            opening = Some(PathBuf::from(args.next().ok_or_else(|| {
-                eframe::Error::AppCreation("--open requires a project path".into())
-            })?));
+            opening.extend(open_paths(&mut args)?);
             continue;
         }
         if a == "--play" {
@@ -7885,10 +7896,7 @@ pub fn run() -> eframe::Result {
             options,
             Box::new(move |cc| {
                 let mut app = PixelCraft::new(cc, shot);
-                if let Some(path) = opening {
-                    app.open_recent(path);
-                    app.play_after_open = play;
-                }
+                app.open_files(opening, play);
                 created.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(Box::new(app))
             }),
@@ -7919,6 +7927,23 @@ pub fn run() -> eframe::Result {
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
+/// Paths listed after one `--open`. The flag repeats, and each list stops at
+/// the next argument that starts with `--`.
+fn open_paths<I>(args: &mut std::iter::Peekable<I>) -> Result<Vec<PathBuf>, eframe::Error>
+where
+    I: Iterator<Item = String>,
+{
+    let mut paths = Vec::new();
+    while let Some(a) = args.next_if(|a| !a.starts_with("--")) {
+        paths.push(PathBuf::from(a));
+    }
+    if paths.is_empty() {
+        return Err(eframe::Error::AppCreation(
+            "--open requires a project path".into(),
+        ));
+    }
+    Ok(paths)
+}
 
 impl std::ops::Deref for PixelCraft {
     type Target = pixelcraft_core::editor::EditorSession;
@@ -7940,6 +7965,15 @@ mod tests {
         let mut a = PixelCraft::with_context(&ctx, None);
         a.replace(Document::new(8, 8), None);
         a
+    }
+    /// Pumps the one-at-a-time loader until every launch file has been handled.
+    fn finish_launch_batch(a: &mut PixelCraft) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while a.open_batch.is_some() {
+            a.poll_open_document();
+            assert!(Instant::now() < deadline, "Launch batch timed out");
+            std::thread::yield_now();
+        }
     }
     #[test]
     fn tilemap_history_counts_shared_snapshot_storage_once() {
@@ -10108,6 +10142,87 @@ mod tests {
         complete(&mut a);
         assert!(a.status.contains("target is no longer active"));
         assert_eq!(a.doc.layers.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_flag_lists_paths_up_to_the_next_flag() {
+        let mut args = ["a.pixel", "b.png", "--open", "c.ase", "--play"]
+            .iter()
+            .map(|a| a.to_string())
+            .peekable();
+        assert_eq!(
+            open_paths(&mut args).unwrap(),
+            ["a.pixel", "b.png"].map(PathBuf::from)
+        );
+        // The flag that ended the list is still next, so --open can repeat.
+        assert_eq!(args.next().as_deref(), Some("--open"));
+        assert_eq!(open_paths(&mut args).unwrap(), [PathBuf::from("c.ase")]);
+        assert_eq!(args.next().as_deref(), Some("--play"));
+        for rest in [<Vec<String>>::new(), vec![String::from("--play")]] {
+            assert!(open_paths(&mut rest.into_iter().peekable()).is_err());
+        }
+    }
+
+    fn launch_project(dir: &Path, name: &str, size: usize) -> PathBuf {
+        let path = dir.join(format!("{name}.pixel"));
+        formats::save(&path, &Document::new(size, size)).unwrap();
+        path
+    }
+
+    #[test]
+    fn launch_files_open_in_order_and_end_on_the_first_tab() {
+        let dir =
+            std::env::temp_dir().join(format!("pixelcraft-open-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ["One", "Two", "Three"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| launch_project(&dir, name, index + 3))
+            .collect::<Vec<_>>();
+        let mut a = app();
+        a.open_files(paths.clone(), true);
+        finish_launch_batch(&mut a);
+        // The starting document keeps tab 0; each file then took the next tab.
+        assert_eq!(a.tabs.len(), 4);
+        assert_eq!(a.active_tab, 1);
+        assert_eq!(a.path, Some(paths[0].clone()));
+        assert_eq!((a.doc.width, a.doc.height), (3, 3));
+        assert_eq!(a.status, "Opened 3 sprites");
+        assert!(a.playing);
+        // Switching through the tabs visits the files in the order given.
+        for (index, path) in paths.iter().enumerate().skip(1) {
+            a.switch_tab(index + 1);
+            assert_eq!(a.path, Some(path.clone()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_batch_reports_a_missing_file_and_opens_the_rest() {
+        let dir =
+            std::env::temp_dir().join(format!("pixelcraft-open-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [
+            launch_project(&dir, "First", 3),
+            dir.join("Missing.pixel"),
+            launch_project(&dir, "Last", 4),
+        ];
+        let mut a = app();
+        a.open_files(paths.to_vec(), false);
+        finish_launch_batch(&mut a);
+        // The normal open error names the file; the files after it still open.
+        assert!(
+            a.status.starts_with("Could not open Missing.pixel: "),
+            "{}",
+            a.status
+        );
+        assert_eq!(a.tabs.len(), 3);
+        assert_eq!(a.active_tab, 1);
+        assert_eq!(a.path, Some(paths[0].clone()));
+        assert_eq!(a.tabs[2].as_ref().unwrap().path, Some(paths[2].clone()));
+        assert!(!a.playing);
+        assert!(a.open_batch.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

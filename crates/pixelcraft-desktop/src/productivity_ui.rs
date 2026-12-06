@@ -887,6 +887,23 @@ impl PixelCraft {
         self.queue_file_open(p, OpenTarget::Tab);
     }
 
+    /// Opens every launch file in its own tab, in the order given, and ends on
+    /// the first one. A file that fails to open reports its error and the rest
+    /// still load.
+    pub(super) fn open_files(&mut self, paths: Vec<PathBuf>, play: bool) {
+        let mut queue: std::collections::VecDeque<PathBuf> = paths.into();
+        if let Some(first) = queue.pop_front() {
+            self.open_batch = Some(OpenBatch {
+                queue,
+                first: None,
+                opened: 0,
+                play,
+                errors: Vec::new(),
+            });
+            self.open_recent(first);
+        }
+    }
+
     pub(super) fn open_as_raster_layer(&mut self, p: PathBuf) {
         self.queue_file_open(
             p,
@@ -942,6 +959,36 @@ impl PixelCraft {
         });
     }
 
+    /// One file of a launch batch has loaded: start the next, or finish on the
+    /// first tab that opened.
+    fn next_batch_open(&mut self) {
+        let next = self
+            .open_batch
+            .as_mut()
+            .and_then(|batch| batch.queue.pop_front());
+        if let Some(next) = next {
+            self.open_recent(next);
+            return;
+        }
+        let Some(batch) = self.open_batch.take() else {
+            return;
+        };
+        if let Some(first) = batch.first {
+            self.switch_tab(first);
+            if batch.play {
+                self.start_playback(false, false);
+            }
+            self.status = format!(
+                "Opened {} sprite{}",
+                batch.opened,
+                if batch.opened == 1 { "" } else { "s" }
+            );
+        }
+        if !batch.errors.is_empty() {
+            self.status = batch.errors.join(" · ");
+        }
+    }
+
     pub(super) fn poll_open_document(&mut self) {
         if self.start.is_some() {
             return;
@@ -953,6 +1000,11 @@ impl PixelCraft {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.open_job = None;
                 self.status = "File loading worker stopped unexpectedly".into();
+                // A launch batch still opens the files after the one that stopped.
+                if let Some(batch) = &mut self.open_batch {
+                    batch.errors.push(self.status.clone());
+                }
+                self.next_batch_open();
                 return;
             }
         };
@@ -982,16 +1034,22 @@ impl PixelCraft {
                     Some("pixel" | "ase" | "aseprite")
                 );
                 self.open_document(d, editable.then_some(p));
-                if std::mem::take(&mut self.play_after_open) {
-                    self.start_playback(false, false);
-                }
                 self.status = "Opened sprite".into();
+                if let Some(batch) = &mut self.open_batch {
+                    batch.first.get_or_insert(self.active_tab);
+                    batch.opened += 1;
+                }
             }
             Err(e) => {
-                self.play_after_open = false;
                 self.status = format!("Could not open: {e}");
+                if let Some(batch) = &mut self.open_batch {
+                    // Several files may fail, so each error names its file.
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    batch.errors.push(format!("Could not open {name}: {e}"));
+                }
             }
         }
+        self.next_batch_open();
     }
 
     pub(super) fn install_raster_layer(
