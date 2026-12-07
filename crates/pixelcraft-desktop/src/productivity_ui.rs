@@ -889,19 +889,53 @@ impl PixelCraft {
 
     /// Opens every launch file in its own tab, in the order given, and ends on
     /// the first one. A file that fails to open reports its error and the rest
-    /// still load.
+    /// still load. Files that arrive while a batch is loading join its queue.
     pub(super) fn open_files(&mut self, paths: Vec<PathBuf>, play: bool) {
-        let mut queue: std::collections::VecDeque<PathBuf> = paths.into();
-        if let Some(first) = queue.pop_front() {
-            self.open_batch = Some(OpenBatch {
-                queue,
-                first: None,
-                opened: 0,
-                play,
-                errors: Vec::new(),
-            });
-            self.open_recent(first);
+        if paths.is_empty() {
+            return;
         }
+        if let Some(batch) = &mut self.open_batch {
+            batch.queue.extend(paths);
+            batch.play |= play;
+            return;
+        }
+        self.open_batch = Some(OpenBatch {
+            queue: paths.into(),
+            first: None,
+            opened: 0,
+            play,
+            errors: Vec::new(),
+        });
+        self.next_batch_open();
+    }
+
+    /// Opens the files a second `pixelcraft --open` handed to this window, then
+    /// asks for the window to come forward.
+    pub(super) fn poll_handoff(&mut self, ctx: &egui::Context) {
+        let Some(requests) = &self.handoff else {
+            return;
+        };
+        // A file the user is opening loads first. Keep polling: in the frame that
+        // finishes it the loader stops asking for repaints on its own.
+        if self.open_job.is_some() && self.open_batch.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+            return;
+        }
+        let requests: Vec<_> = requests.try_iter().collect();
+        if requests.is_empty() {
+            return;
+        }
+        for request in requests {
+            self.open_files(request.paths, request.play);
+        }
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        // The platform may still keep the caller's window in front.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Informational,
+        ));
     }
 
     pub(super) fn open_as_raster_layer(&mut self, p: PathBuf) {

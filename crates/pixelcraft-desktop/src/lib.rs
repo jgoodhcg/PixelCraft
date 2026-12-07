@@ -24,6 +24,7 @@ mod freehand_stroke;
 mod menu_ui;
 #[cfg(target_os = "macos")]
 mod native_app_menu;
+mod open_handoff;
 mod recent_files;
 mod workspace_navigation;
 use file_path_dialog::{FilePathDialog, FilePathPurpose};
@@ -724,6 +725,12 @@ struct PixelCraft {
     cel_occupied: Vec<Vec<bool>>,
     open_job: Option<FileOpenJob>,
     open_batch: Option<OpenBatch>,
+    /// Files a second `pixelcraft --open` handed to this window.
+    /// Dropped before the listener, so a file list arriving as the editor goes
+    /// away is refused rather than queued for nobody.
+    handoff: Option<std::sync::mpsc::Receiver<open_handoff::Request>>,
+    /// Takes hand-offs for as long as the window stays open.
+    handoff_listener: Option<open_handoff::Listener>,
     export_job: Option<ExportJob>,
     export_confirmation: Option<export_actions::ExportConfirmation>,
     export_preflight: Option<export_actions::ExportPreflight>,
@@ -975,6 +982,8 @@ impl PixelCraft {
             cel_occupied: vec![],
             open_job: None,
             open_batch: None,
+            handoff: None,
+            handoff_listener: None,
             export_job: None,
             export_confirmation: None,
             export_preflight: None,
@@ -7253,6 +7262,7 @@ impl PixelCraft {
             }
         }
         self.autosave(false, &ctx);
+        self.poll_handoff(&ctx);
         self.poll_open_document();
         self.poll_reference_sources(&ctx);
         self.poll_export();
@@ -7793,7 +7803,7 @@ fn standalone_check(root: PathBuf) -> Result<(), String> {
     Ok(())
 }
 /// Window flags, printed ahead of the shared headless tools by `--help`.
-const EDITOR_HELP: &str = "PixelCraft editor\n  pixelcraft [--open FILE...] [--play] [--screenshot PNG.png]\n--open repeats and each one lists paths up to the next flag. Every file opens in its own tab, in the order given, with the first one active. --play starts playback. --screenshot saves the window as a PNG and exits.";
+const EDITOR_HELP: &str = "PixelCraft editor\n  pixelcraft [--open FILE...] [--play] [--screenshot PNG.png] [--new-window]\n--open repeats and each one lists paths up to the next flag. Every file opens in its own tab, in the order given, with the first one active. --play starts playback. --screenshot saves the window as a PNG and exits. While a PixelCraft window is open, --open hands the files to that window instead of starting another. --new-window starts another window.";
 pub fn run() -> eframe::Result {
     let headless_args: Vec<String> = std::env::args().skip(1).collect();
     if headless_args
@@ -7839,6 +7849,7 @@ pub fn run() -> eframe::Result {
     let mut shot = None;
     let mut opening = Vec::new();
     let mut play = false;
+    let mut new_window = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         if a == "--open" {
@@ -7847,6 +7858,10 @@ pub fn run() -> eframe::Result {
         }
         if a == "--play" {
             play = true;
+            continue;
+        }
+        if a == "--new-window" {
+            new_window = true;
             continue;
         }
         if a == "--standalone-check" {
@@ -7870,6 +7885,12 @@ pub fn run() -> eframe::Result {
             }
         }
     }
+    // A running window takes the files instead of a second one starting. A
+    // screenshot run keeps a window of its own, which closes once it has saved.
+    if !new_window && shot.is_none() && !opening.is_empty() && open_handoff::send(&opening, play) {
+        println!("PixelCraft is already running; it is opening the files there.");
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(app_icon())
@@ -7888,6 +7909,20 @@ pub fn run() -> eframe::Result {
         },
         ..Default::default()
     };
+    // Take hand-offs from the first moment, before the window exists. When
+    // another window already takes them, this one simply does not.
+    let (handoff_listener, handoff) = if shot.is_some() {
+        (None, None)
+    } else {
+        match open_handoff::Listener::listen() {
+            Ok(Some((listener, requests))) => (Some(listener), Some(requests)),
+            Ok(None) => (None, None),
+            Err(reason) => {
+                eprintln!("This window cannot take files from other launches: {reason}");
+                (None, None)
+            }
+        }
+    };
     let app_created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let created = app_created.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7896,6 +7931,11 @@ pub fn run() -> eframe::Result {
             options,
             Box::new(move |cc| {
                 let mut app = PixelCraft::new(cc, shot);
+                app.handoff = handoff;
+                app.handoff_listener = handoff_listener;
+                if let Some(listener) = &app.handoff_listener {
+                    listener.set_wake(cc.egui_ctx.clone());
+                }
                 app.open_files(opening, play);
                 created.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(Box::new(app))
@@ -10159,7 +10199,11 @@ mod tests {
         assert_eq!(args.next().as_deref(), Some("--open"));
         assert_eq!(open_paths(&mut args).unwrap(), [PathBuf::from("c.ase")]);
         assert_eq!(args.next().as_deref(), Some("--play"));
-        for rest in [<Vec<String>>::new(), vec![String::from("--play")]] {
+        for rest in [
+            <Vec<String>>::new(),
+            vec![String::from("--play")],
+            vec![String::from("--new-window")],
+        ] {
             assert!(open_paths(&mut rest.into_iter().peekable()).is_err());
         }
     }
@@ -10223,6 +10267,258 @@ mod tests {
         assert_eq!(a.tabs[2].as_ref().unwrap().path, Some(paths[2].clone()));
         assert!(!a.playing);
         assert!(a.open_batch.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An editor that takes hand-offs, with the channel a second launch writes to.
+    fn handoff_editor() -> (PixelCraft, std::sync::mpsc::Sender<open_handoff::Request>) {
+        let (send, handoff) = std::sync::mpsc::channel();
+        let mut a = app();
+        a.handoff = Some(handoff);
+        (a, send)
+    }
+
+    /// Whether a command asks the platform to bring the window forward.
+    fn raises(command: &egui::ViewportCommand) -> bool {
+        matches!(
+            command,
+            egui::ViewportCommand::Focus
+                | egui::ViewportCommand::Minimized(_)
+                | egui::ViewportCommand::RequestUserAttention(_)
+        )
+    }
+
+    /// Polls the hand-off queue once and returns what was asked of the window.
+    /// A frame carries settings of egui's own, so only raising commands count.
+    fn poll_handoff(a: &mut PixelCraft) -> Vec<egui::ViewportCommand> {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| a.poll_handoff(ui.ctx()));
+        out.textures_delta.clear();
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or_else(Vec::new, |out| {
+                out.commands.iter().filter(|c| raises(c)).cloned().collect()
+            })
+    }
+
+    #[test]
+    fn handed_files_open_as_tabs_and_ask_for_the_window_to_come_forward() {
+        let dir =
+            std::env::temp_dir().join(format!("pixelcraft-handoff-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ["One", "Two"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| launch_project(&dir, name, index + 3))
+            .collect::<Vec<_>>();
+        let (mut a, send) = handoff_editor();
+        // Nothing arrived, so nothing is asked of the window.
+        assert!(poll_handoff(&mut a).is_empty());
+        send.send(open_handoff::Request::new(
+            &paths,
+            true,
+            Path::new("/caller"),
+        ))
+        .unwrap();
+        drop(send);
+        let commands = poll_handoff(&mut a);
+        assert!(
+            commands.contains(&egui::ViewportCommand::Focus),
+            "{commands:?}"
+        );
+        assert!(
+            commands.contains(&egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational
+            )),
+            "{commands:?}"
+        );
+        finish_launch_batch(&mut a);
+        // The starting document keeps tab 0; the handed files took the next tabs.
+        assert_eq!(a.tabs.len(), 3);
+        assert_eq!(a.active_tab, 1);
+        assert_eq!(a.path, Some(paths[0].clone()));
+        assert!(a.playing);
+        assert_eq!(a.status, "Opened 2 sprites");
+        a.switch_tab(2);
+        assert_eq!(a.path, Some(paths[1].clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handed_files_join_the_batch_that_is_already_loading() {
+        let dir =
+            std::env::temp_dir().join(format!("pixelcraft-handoff-join-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ["One", "Two", "Three"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| launch_project(&dir, name, index + 3))
+            .collect::<Vec<_>>();
+        let (mut a, send) = handoff_editor();
+        // A second launch reaches the window before its own first file has loaded.
+        send.send(open_handoff::Request::new(
+            &paths[1..],
+            true,
+            Path::new("/caller"),
+        ))
+        .unwrap();
+        drop(send);
+        a.open_files(paths[..1].to_vec(), false);
+        poll_handoff(&mut a);
+        // Every file loads once, in arrival order, and the batch ends on the first.
+        assert!(
+            a.open_batch
+                .as_ref()
+                .unwrap()
+                .queue
+                .iter()
+                .eq(paths[1..].iter())
+        );
+        finish_launch_batch(&mut a);
+        assert_eq!(a.tabs.len(), 4);
+        assert_eq!(a.active_tab, 1);
+        assert_eq!(a.path, Some(paths[0].clone()));
+        // --play from the second launch starts the merged batch.
+        assert!(a.playing);
+        assert_eq!(a.status, "Opened 3 sprites");
+        for (index, path) in paths.iter().enumerate().skip(1) {
+            a.switch_tab(index + 1);
+            assert_eq!(a.path, Some(path.clone()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handed_files_wait_for_the_file_the_user_is_opening() {
+        let dir =
+            std::env::temp_dir().join(format!("pixelcraft-handoff-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = launch_project(&dir, "Mine", 3);
+        let handed = launch_project(&dir, "Handed", 4);
+        let (mut a, send) = handoff_editor();
+        // The user's own file is still loading when a second launch arrives.
+        let (loading, receiver) = std::sync::mpsc::channel();
+        a.open_job = Some(FileOpenJob {
+            target: OpenTarget::Tab,
+            receiver,
+        });
+        send.send(open_handoff::Request::new(
+            std::slice::from_ref(&handed),
+            false,
+            Path::new("/caller"),
+        ))
+        .unwrap();
+        drop(send);
+        // The hand-off stays queued, and the window is not asked forward yet.
+        assert!(poll_handoff(&mut a).is_empty());
+        assert!(a.open_batch.is_none());
+        loading
+            .send((mine.clone(), Ok(Document::new(3, 3))))
+            .unwrap();
+        a.poll_open_document();
+        assert_eq!(a.path, Some(mine.clone()));
+        // With the loader free, the handed file opens as the next tab.
+        let commands = poll_handoff(&mut a);
+        assert!(
+            commands.contains(&egui::ViewportCommand::Focus),
+            "{commands:?}"
+        );
+        finish_launch_batch(&mut a);
+        assert_eq!(a.tabs.len(), 3);
+        assert_eq!(a.active_tab, 2);
+        assert_eq!(a.path, Some(handed.clone()));
+        // The user's file is not counted as part of the hand-off.
+        assert_eq!(a.status, "Opened 1 sprite");
+        a.switch_tab(1);
+        assert_eq!(a.path, Some(mine.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_handoff_waiting_for_the_loader_keeps_the_editor_polling() {
+        let (mut a, send) = handoff_editor();
+        let (_loading, receiver) = std::sync::mpsc::channel();
+        a.open_job = Some(FileOpenJob {
+            target: OpenTarget::Tab,
+            receiver,
+        });
+        send.send(open_handoff::Request::new(
+            &[PathBuf::from("a.pixel")],
+            false,
+            Path::new("/caller"),
+        ))
+        .unwrap();
+        drop(send);
+        let ctx = egui::Context::default();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        ctx.set_request_repaint_callback(move |info: egui::RequestRepaintInfo| {
+            log.lock().unwrap().push(info.delay)
+        });
+        // A settled editor repaints on its own only after a long idle. Check
+        // that, so a request in the frame below is the hand-off's own.
+        let mut settled = false;
+        for _ in 0..8 {
+            asked.lock().unwrap().clear();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+            settled = asked.lock().unwrap().is_empty();
+            if settled {
+                break;
+            }
+        }
+        assert!(settled, "a bare frame keeps asking for repaints");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| a.poll_handoff(ui.ctx()));
+        out.textures_delta.clear();
+        // The frame that finishes the other file would otherwise be the last for a while.
+        let asked = asked.lock().unwrap().clone();
+        assert!(
+            asked
+                .iter()
+                .any(|delay| *delay <= Duration::from_millis(25)),
+            "no repaint was asked for: {asked:?}"
+        );
+        assert!(a.open_batch.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_second_launch_hands_its_files_to_the_running_window() {
+        let dir =
+            std::env::temp_dir().join(format!("pixelcraft-handoff-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("open.sock");
+        let paths = ["One", "Two"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| launch_project(&dir, name, index + 3))
+            .collect::<Vec<_>>();
+        let (listener, handoff) = open_handoff::listen_at(&socket)
+            .unwrap()
+            .expect("another window holds the socket");
+        let ctx = egui::Context::default();
+        listener.set_wake(ctx.clone());
+        let mut a = app();
+        a.handoff = Some(handoff);
+        a.handoff_listener = Some(listener);
+        // The second launch resolves its relative paths, then leaves with success.
+        let relative = ["One.pixel", "Two.pixel"].map(PathBuf::from);
+        let request = open_handoff::Request::new(&relative, false, &dir);
+        assert!(open_handoff::deliver(&socket, &request));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while a.open_batch.is_none() {
+            a.poll_handoff(&ctx);
+            assert!(Instant::now() < deadline, "the hand-off never arrived");
+            std::thread::yield_now();
+        }
+        finish_launch_batch(&mut a);
+        assert_eq!(a.tabs.len(), 3);
+        assert_eq!(a.active_tab, 1);
+        assert_eq!(a.path, Some(paths[0].clone()));
+        a.switch_tab(2);
+        assert_eq!(a.path, Some(paths[1].clone()));
+        drop(a);
+        assert!(!socket.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
